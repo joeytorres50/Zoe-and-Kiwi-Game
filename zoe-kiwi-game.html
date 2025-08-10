@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Zoe and Kiwi Game</title>
+  <style>
+    /* Simple reset and styling */
+    body {
+      margin: 0;
+      background-color: black;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      height: 100vh;
+      overflow: hidden;
+      color: #eee;
+      font-family: sans-serif;
+    }
+
+    #gameCanvas {
+      background-color: #222;
+      image-rendering: pixelated;
+      border: 2px solid #444;
+    }
+
+    #info {
+      margin-top: 8px;
+      text-align: center;
+      font-size: 14px;
+    }
+  </style>
+</head>
+<body>
+  <!-- Canvas for the game -->
+  <canvas id="gameCanvas" width="512" height="288"></canvas>
+  <!-- Instructions -->
+  <div id="info">
+    Use arrow keys (or WASD) to move Zoe. Press <strong>F</strong> to feed Kiwi when hungry. Press <strong>P</strong> to play with Kiwi.
+  </div>
+
+  <script>
+    // Grab canvas and context
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+
+    // Define the size of each tile in pixels
+    const tileSize = 32;
+
+    /*
+     * Player (Zoe) object. Coordinates are stored in tile units rather than raw pixels
+     * to make movement and collision easier to reason about. The display uses offsets
+     * so Zoe doesn’t fill an entire tile which gives a more sprite-like appearance.
+     */
+    const player = {
+      x: 4,        // tile coordinate
+      y: 4,        // tile coordinate
+      width: 24,   // pixel size for drawing
+      height: 28,  // pixel size for drawing
+      color: '#ff8866',
+      speed: 3     // tiles per second
+    };
+
+    /*
+     * Kiwi the cat. Coordinates are in tile units. Additional state tracks hunger
+     * and boredom. When hungry, Kiwi shows an exclamation mark and will accept food.
+     * When bored (but not hungry), Kiwi will eventually chase Zoe and scratch.
+     */
+    const cat = {
+      x: 10,
+      y: 6,
+      width: 20,
+      height: 20,
+      color: '#000000',
+      hungry: false,
+      nextMeal: 10,        // seconds until Kiwi becomes hungry at the start
+      hungerInterval: 30,  // seconds between meals
+      boredom: 0,
+      boredomThreshold: 20
+    };
+
+    // Track keyboard state. We listen for both arrow keys and WASD for convenience.
+    const keys = {};
+    document.addEventListener('keydown', (e) => {
+      keys[e.key.toLowerCase()] = true;
+    });
+    document.addEventListener('keyup', (e) => {
+      keys[e.key.toLowerCase()] = false;
+    });
+
+    /*
+     * Messages to display to the player. Each message has a time when it expires.
+     * We will draw messages at the bottom of the canvas and remove them after their
+     * duration has elapsed.
+     */
+    let messages = [];
+
+    /**
+     * Adds a message to the messages queue. The message will be visible for the
+     * specified duration in seconds.
+     * @param {string} text The message text
+     * @param {number} duration Duration in seconds
+     */
+    function addMessage(text, duration = 3) {
+      messages.push({ text, time: Date.now() + duration * 1000 });
+    }
+
+    /**
+     * Draws the walls, basic furniture, and apartment layout. This is intentionally
+     * simple and minimalist, using solid colors to evoke a pixel-art feel.
+     */
+    function drawApartment() {
+      // Clear background
+      ctx.fillStyle = '#555555';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      // Outer walls
+      ctx.fillStyle = '#333333';
+      ctx.fillRect(0, 0, canvas.width, tileSize);                          // Top wall
+      ctx.fillRect(0, canvas.height - tileSize, canvas.width, tileSize);    // Bottom wall
+      ctx.fillRect(0, 0, tileSize, canvas.height);                          // Left wall
+      ctx.fillRect(canvas.width - tileSize, 0, tileSize, canvas.height);    // Right wall
+
+      // Bed (purple rectangle)
+      ctx.fillStyle = '#806b9b';
+      ctx.fillRect(tileSize * 2, tileSize * 2, tileSize * 3, tileSize * 2);
+
+      // Table (brown rectangle)
+      ctx.fillStyle = '#8b5a2b';
+      ctx.fillRect(tileSize * 9.5, tileSize * 3, tileSize * 2, tileSize * 1);
+
+      // Window (blueish rectangle)
+      ctx.fillStyle = '#3c6e8f';
+      ctx.fillRect(tileSize * 12, tileSize * 1, tileSize * 3, tileSize * 2);
+
+      // Closet (bathroom closet door)
+      ctx.fillStyle = '#444444';
+      ctx.fillRect(tileSize * 14, tileSize * 5, tileSize * 1, tileSize * 2);
+    }
+
+    /**
+     * Draws a given character (player or cat) at its tile coordinates. We offset
+     * by a few pixels so the character sits nicely within the tile.
+     * @param {object} character
+     */
+    function drawCharacter(character) {
+      ctx.fillStyle = character.color;
+      ctx.fillRect(character.x * tileSize + (tileSize - character.width) / 2,
+                   character.y * tileSize + (tileSize - character.height) / 2,
+                   character.width,
+                   character.height);
+    }
+
+    /**
+     * Draw Kiwi the cat with additional status indicators. An exclamation mark
+     * indicates hunger; a question mark indicates boredom when it exceeds the
+     * threshold but Kiwi is not hungry.
+     */
+    function drawCat() {
+      drawCharacter(cat);
+      ctx.font = '16px sans-serif';
+      ctx.textBaseline = 'bottom';
+
+      if (cat.hungry) {
+        ctx.fillStyle = '#ffff00';
+        ctx.fillText('!', cat.x * tileSize + tileSize / 2 - 4, cat.y * tileSize);
+      } else if (cat.boredom > cat.boredomThreshold) {
+        ctx.fillStyle = '#00ffff';
+        ctx.fillText('?', cat.x * tileSize + tileSize / 2 - 4, cat.y * tileSize);
+      }
+    }
+
+    /**
+     * Draw all active messages on screen. Messages are drawn above the bottom
+     * wall, stacking upward. Old messages are filtered out before drawing.
+     */
+    function drawMessages() {
+      const now = Date.now();
+      messages = messages.filter(msg => msg.time > now);
+      ctx.font = '14px sans-serif';
+      ctx.textBaseline = 'bottom';
+      messages.forEach((msg, idx) => {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillText(msg.text, tileSize, canvas.height - tileSize - 10 - idx * 18);
+      });
+    }
+
+    /**
+     * Calculate the Euclidean distance between two entities (player and cat) in
+     * tile space. This is useful for deciding whether Zoe is close enough to
+     * interact with Kiwi.
+     * @param {object} a
+     * @param {object} b
+     * @returns {number}
+     */
+    function distance(a, b) {
+      const dx = a.x - b.x;
+      const dy = a.y - b.y;
+      return Math.sqrt(dx * dx + dy * dy);
+    }
+
+    /**
+     * Handles player movement based on the keyboard state. Movement is
+     * normalized so diagonal movement isn’t faster. The player is constrained
+     * to stay within the apartment walls.
+     * @param {number} delta Time since last frame in seconds
+     */
+    function handleMovement(delta) {
+      let dx = 0;
+      let dy = 0;
+
+      if (keys['arrowup'] || keys['w']) dy -= 1;
+      if (keys['arrowdown'] || keys['s']) dy += 1;
+      if (keys['arrowleft'] || keys['a']) dx -= 1;
+      if (keys['arrowright'] || keys['d']) dx += 1;
+
+      // Normalize diagonal movement
+      if (dx !== 0 && dy !== 0) {
+        const inv = 1 / Math.sqrt(2);
+        dx *= inv;
+        dy *= inv;
+      }
+
+      // Apply movement scaled by speed and delta time
+      player.x += dx * player.speed * delta;
+      player.y += dy * player.speed * delta;
+
+      // Constrain to inside of walls (leave one tile margin)
+      const maxX = canvas.width / tileSize - 2;
+      const maxY = canvas.height / tileSize - 2;
+      if (player.x < 1) player.x = 1;
+      if (player.y < 1) player.y = 1;
+      if (player.x > maxX) player.x = maxX;
+      if (player.y > maxY) player.y = maxY;
+    }
+
+    /**
+     * Update Kiwi’s state: manage hunger and boredom timers, and handle chasing
+     * behavior when boredom is high. If Kiwi catches Zoe, a scratch message
+     * appears and boredom resets.
+     * @param {number} delta Time since last frame in seconds
+     */
+    function updateCat(delta) {
+      // Hunger countdown
+      if (!cat.hungry) {
+        cat.nextMeal -= delta;
+        if (cat.nextMeal <= 0) {
+          cat.hungry = true;
+          cat.nextMeal = 0;
+          addMessage('Kiwi is hungry! Press F to feed.', 5);
+        }
+      }
+
+      // Boredom increases when not hungry
+      if (!cat.hungry) {
+        cat.boredom += delta;
+      } else {
+        cat.boredom = 0;
+      }
+
+      // If Kiwi gets too bored, she will chase Zoe
+      if (!cat.hungry && cat.boredom > cat.boredomThreshold) {
+        const dx = player.x - cat.x;
+        const dy = player.y - cat.y;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+        if (dist > 0) {
+          const speed = 1; // cat speed (tiles per second)
+          cat.x += (dx / dist) * speed * delta;
+          cat.y += (dy / dist) * speed * delta;
+        }
+        // If Kiwi reaches Zoe, scratch and reset boredom
+        if (distance(cat, player) < 0.8) {
+          addMessage('Kiwi scratches you for attention!', 3);
+          cat.boredom = 0;
+        }
+      }
+    }
+
+    /**
+     * Handle interactions: feeding and playing. These are triggered when the
+     * player presses F or P while near Kiwi. Feeding is only successful when
+     * Kiwi is hungry. Playing reduces boredom when Kiwi isn’t hungry.
+     */
+    function handleInteractions() {
+      // Feed interaction
+      if (keys['f']) {
+        if (distance(player, cat) < 1.5) {
+          if (cat.hungry) {
+            cat.hungry = false;
+            cat.nextMeal = cat.hungerInterval;
+            addMessage('You fed Kiwi. Good job!', 3);
+          } else {
+            addMessage('Kiwi isn\'t hungry yet!', 3);
+            // Increase boredom slightly if disturbed
+            cat.boredom += 5;
+          }
+        } else {
+          addMessage('Get closer to Kiwi to feed her.', 2);
+        }
+        // Prevent continuous triggering while key is held down
+        keys['f'] = false;
+      }
+
+      // Play interaction
+      if (keys['p']) {
+        if (distance(player, cat) < 1.5) {
+          if (!cat.hungry) {
+            // Reduce boredom significantly when playing
+            cat.boredom = Math.max(0, cat.boredom - 10);
+            addMessage('You play with Kiwi.', 2);
+          } else {
+            addMessage('Kiwi wants food, not play!', 2);
+          }
+        } else {
+          addMessage('Get closer to Kiwi to play with her.', 2);
+        }
+        keys['p'] = false;
+      }
+    }
+
+    // Initialize last update time for delta calculation
+    let lastTime = Date.now();
+
+    /**
+     * Main update loop called via requestAnimationFrame. Handles input,
+     * updates game state, and renders everything in order.
+     */
+    function update() {
+      const now = Date.now();
+      const delta = (now - lastTime) / 1000; // convert ms to seconds
+      lastTime = now;
+
+      // Update game logic
+      handleMovement(delta);
+      updateCat(delta);
+      handleInteractions();
+
+      // Draw everything
+      drawApartment();
+      drawCharacter(player);
+      drawCat();
+      drawMessages();
+
+      // Request the next frame
+      requestAnimationFrame(update);
+    }
+
+    // Start the game
+    update();
+  </script>
+</body>
+</html>
